@@ -21,7 +21,7 @@ async def main():
         DeliveryWorker(
             message_queue=message_queue,
             worker_id=w_id
-        ) for w_id in range(1,3)
+        ) for w_id in range(1,4)
     ]
 
     # starting consumer in background....
