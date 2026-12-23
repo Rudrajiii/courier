@@ -1,9 +1,10 @@
 import asyncio
 from message import Message
-
+from configs.configuration import MAX_RETRIES
 class MessageQueue:
     def __init__(self):
         self.queue = asyncio.Queue()
+        self.dlq = asyncio.Queue()
         self.inflight_messages = {}
 
     async def publish(self , message: Message):
@@ -36,16 +37,29 @@ class MessageQueue:
 
         del self.inflight_messages[message.id]
 
-        if requeue:
+        if requeue and message.retry_count < MAX_RETRIES:
             message.retry_count += 1
 
             await self.queue.put(message)
 
             print(
                 f"[NACK] requeued: {message.id} ",
-                f"(Attempt {message.retry_count})"
+                f"(Retry Attempt {message.retry_count} / {MAX_RETRIES})"
             )
         else:
-            print(f"[NACK] message rejected -> {message.id}")
+            # print(f"[NACK] message rejected -> {message.id}")
+            await self.dlq.put(message)
+
+            print(f"[MOVE_TO_DLQ] DLQ - ")
+            print(f"max retry count exceeded for msg = {message.id}")
 
         self.queue.task_done()
+
+    def inspect_dlq(self):
+        print("\n---DEAD LETTER QUEUE---")
+        if self.dlq.empty():
+            print("No failed msg...")
+            return
+
+        for message in list(self.dlq._queue):
+            print(message.to_dict())

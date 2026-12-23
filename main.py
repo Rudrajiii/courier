@@ -44,5 +44,11 @@ async def main():
 
     print("All deliveries done...\n")
 
+    # now inspect the dead letter queue 
+    # for failed message's
+    message_queue.inspect_dlq()
+
+
+
 
 asyncio.run(main())
