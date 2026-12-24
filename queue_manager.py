@@ -8,6 +8,7 @@ class MessageQueue:
         self.dlq = asyncio.Queue()
         self.delayed_queue = asyncio.PriorityQueue()
         self.inflight_messages = {}
+        self.retry_condition = asyncio.Condition()
 
     async def publish(self , message: Message):
         await self.queue.put(message)
@@ -73,9 +74,11 @@ class MessageQueue:
 
         message.next_retry_at = retry_at
 
-        self.delayed_queue.put(
-            (retry_at.timestamp() , message.id , message)
-        )
+        async with self.retry_condition:
+            await self.delayed_queue.put(
+                    (retry_at.timestamp() , message.id , message)
+            )
+            self.retry_condition.notify()
 
         print(
             f"[RETRY_SCHEDULED] message_id={message.id}"
@@ -83,28 +86,53 @@ class MessageQueue:
         )
 
     async def retry_scheduler(self):
-        # 1. Get the message with the earliest retry deadline
-        # 2. Calculate how much time remains
-        # 3. Wait until that deadline
-        # 4. Move the message back into the main queue
-        # 5. Repeat
-
+        # 1. Acquire the retry condition lock.
+        # 2. Check whether the delayed queue is empty.
+            # If empty, wait until a notification arrives.
+        # 3. Peek at the message with the earliest retry deadline.
+        # 4. Calculate how much time remains until its retry deadline.
+        # 5. If the deadline hasn't arrived:
+            # Wait until the deadline OR until a new message is added.
+            # If notified, restart the loop and check the queue again.
+        # 6. If the deadline has arrived:
+            # Remove the earliest message from the delayed queue.
+        # 7. Release the retry condition lock.
+        # 8. Move the message back into the main queue.
+        # 9. Mark the delayed queue's task as completed.
+        # 10. Repeat.
         while True:
 
-            retry_at , message_id , message = (
-                await self.delayed_queue.get()
-            )
+            async with self.retry_condition:
 
-            current_time = datetime.now().timestamp()
-            delay = retry_at - current_time
+                # 2
+                while self.delayed_queue.empty():
+                    await self.retry_condition.wait()
 
-            if delay > 0:
-                await asyncio.sleep(delay)
+                # 3
+                retry_at , message_id , message = (
+                    self.delayed_queue._queue[0]
+                )
+
+                current_time = datetime.now().timestamp()
+                delay = retry_at - current_time
+
+                if delay > 0:
+                    try:
+                        # 5
+                        await asyncio.wait_for(
+                            self.retry_condition.wait(),
+                            timeout=delay
+                        )
+                    except TimeoutError:
+                        pass
+
+                    continue
+
+                self.delayed_queue.get_nowait()
 
             await self.queue.put(message)
-
             self.delayed_queue.task_done()
-
+    
             print(
                 f"[READY_STATE] message_id={message_id} "
                 f"back to main queue"
