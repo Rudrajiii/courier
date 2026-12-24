@@ -10,6 +10,7 @@ class Message:
     retry_count: int = 0
     last_error: str | None = None
     failed_at: datetime | None = None
+    next_retry_at: datetime | None = None
 
     def to_dict(self) -> dict:
         return {
