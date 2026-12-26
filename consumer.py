@@ -39,7 +39,7 @@ class DeliveryWorker:
                     f"Delivery Done -> message_id={message.id}"
                 )
 
-                self.message_queue.ack(message)
+                await self.message_queue.ack(message)
 
             except asyncio.CancelledError:
 

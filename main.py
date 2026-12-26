@@ -30,19 +30,26 @@ async def main():
         for worker in workers
     ]
 
+    retry_task = asyncio.create_task(
+        message_queue.retry_scheduler()
+    )
+
     for delivery in deliveries:
         await producer.create_delivery(delivery)
 
-    await message_queue.queue.join()
+    await message_queue.wait_untill_all_done()
+
+    print("[SHUTDOWN] all messages are processed...")
 
     for worker_task in worker_tasks:
         worker_task.cancel()
 
+    retry_task.cancel()
 
-    await asyncio.gather(*worker_tasks , return_exceptions=True)
+    await asyncio.gather(*worker_tasks , retry_task, return_exceptions=True)
 
 
-    print("All deliveries done...\n")
+    print("[SHUTDOWN] all background tasks are stopped...\n")
 
     # now inspect the dead letter queue 
     # for failed message's

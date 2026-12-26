@@ -1,6 +1,6 @@
 import asyncio
 from message import Message
-from configs.configuration import MAX_RETRIES
+from configs.configuration import MAX_RETRIES , FIXED_BASE_DELAY
 from datetime import datetime , timedelta
 class MessageQueue:
     def __init__(self):
@@ -9,8 +9,11 @@ class MessageQueue:
         self.delayed_queue = asyncio.PriorityQueue()
         self.inflight_messages = {}
         self.retry_condition = asyncio.Condition()
+        self.pending_message = 0
+        self.pending_condition = asyncio.Condition()
 
     async def publish(self , message: Message):
+        await self.register_message()
         await self.queue.put(message)
         print("[QUEUE] published message->", message.id)
 
@@ -22,7 +25,7 @@ class MessageQueue:
         
         return message
 
-    def ack(self, message:Message):
+    async def ack(self, message:Message):
         if message.id not in self.inflight_messages:
             return
 
@@ -30,6 +33,8 @@ class MessageQueue:
 
         # fucking synchronous...took me 20 mins to find out
         self.queue.task_done()
+
+        await self.complete_message()
 
         print(f"[ACK] Message processed -> {message.id}")
 
@@ -43,29 +48,23 @@ class MessageQueue:
         if requeue and message.retry_count < MAX_RETRIES:
             message.retry_count += 1
 
-            await self.queue.put(message)
+            await self.schedule_retry(
+                message,
+                delay=FIXED_BASE_DELAY
+            )
 
             print(
-                f"[NACK] requeued: {message.id} ",
-                f"(Retry Attempt {message.retry_count} / {MAX_RETRIES})"
+                f"[NACK] retry scheduled: {message.id} ",
             )
         else:
             # print(f"[NACK] message rejected -> {message.id}")
             await self.dlq.put(message)
 
-            print(f"[MOVE_TO_DLQ] DLQ - ")
-            print(f"max retry count exceeded for msg = {message.id}")
+            print(f"[MOVE_TO_DLQ] max retry count exceeded for msg = {message.id}")
+
+            await self.complete_message()
 
         self.queue.task_done()
-
-    def inspect_dlq(self):
-        print("\n---DEAD LETTER QUEUE---")
-        if self.dlq.empty():
-            print("No failed msg...")
-            return
-
-        for message in list(self.dlq._queue):
-            print(message.to_dict())
 
     async def schedule_retry(self , message: Message , delay: float):
         # schedule a message for retry with a delay
@@ -81,8 +80,10 @@ class MessageQueue:
             self.retry_condition.notify()
 
         print(
-            f"[RETRY_SCHEDULED] message_id={message.id}"
-            f"at {message.next_retry_at}"
+            f"[RETRY_SCHEDULED] message_id={message.id} "
+            f"retry_count={message.retry_count} "
+            f"delay={delay:.2f}s "
+            f"next_retry_at={message.next_retry_at}"
         )
 
     async def retry_scheduler(self):
@@ -128,6 +129,8 @@ class MessageQueue:
 
                     continue
 
+                # it's just removing the earliest message 
+                # from the delayed queue
                 self.delayed_queue.get_nowait()
 
             await self.queue.put(message)
@@ -138,5 +141,28 @@ class MessageQueue:
                 f"back to main queue"
             )
 
+    async def register_message(self):
+        async with self.pending_condition:
+            self.pending_message += 1
 
+    async def complete_message(self):
+        async with self.pending_condition:
+            self.pending_message -= 1
 
+            if self.pending_message == 0:
+                self.pending_condition.notify_all()
+
+    async def wait_untill_all_done(self):
+        async with self.pending_condition:
+
+            while self.pending_message > 0:
+                await self.pending_condition.wait()
+
+    def inspect_dlq(self):
+        print("\n---DEAD LETTER QUEUE---")
+        if self.dlq.empty():
+            print("No failed msg...")
+            return
+
+        for message in list(self.dlq._queue):
+            print(message.to_dict())
