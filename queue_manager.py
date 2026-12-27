@@ -2,6 +2,8 @@ import asyncio
 from message import Message
 from configs.configuration import MAX_RETRIES , FIXED_BASE_DELAY
 from datetime import datetime , timedelta
+from utils.message_states import MessageState
+
 class MessageQueue:
     def __init__(self):
         self.queue = asyncio.Queue()
@@ -15,35 +17,44 @@ class MessageQueue:
     async def publish(self , message: Message):
         await self.register_message()
         await self.queue.put(message)
-        print("[QUEUE] published message->", message.id)
+        print("[QUEUE] published message->", message.short_id)
 
     async def consume(self):
         message = await self.queue.get()
 
-        if message.id not in self.inflight_messages:
-            self.inflight_messages[message.id] = message
+        message.transition_to(MessageState.PROCESSING)
+
+        if message.short_id not in self.inflight_messages:
+            self.inflight_messages[message.short_id] = message
         
         return message
 
     async def ack(self, message:Message):
-        if message.id not in self.inflight_messages:
+        if message.short_id not in self.inflight_messages:
             return
 
-        del self.inflight_messages[message.id]
+        del self.inflight_messages[message.short_id]
 
         # fucking synchronous...took me 20 mins to find out
+        message.transition_to(MessageState.COMPLETED)
         self.queue.task_done()
+
+
+        print(
+            f"[ACK] Message processed -> {message.short_id} "
+            f"state={message.state.value} "
+            )
 
         await self.complete_message()
 
-        print(f"[ACK] Message processed -> {message.id}")
+
 
     async def nack(self , message:Message , requeue=True):
 
-        if message.id not in self.inflight_messages:
+        if message.short_id not in self.inflight_messages:
             return
 
-        del self.inflight_messages[message.id]
+        del self.inflight_messages[message.short_id]
 
         if requeue and message.retry_count < MAX_RETRIES:
             message.retry_count += 1
@@ -54,15 +65,21 @@ class MessageQueue:
             )
 
             print(
-                f"[NACK] retry scheduled: {message.id} ",
+                f"[NACK] retry scheduled: {message.short_id} ",
             )
         else:
-            # print(f"[NACK] message rejected -> {message.id}")
+            # print(f"[NACK] message rejected -> {message.short_id}")
+            message.transition_to(MessageState.DEAD_LETTERED)
             await self.dlq.put(message)
 
-            print(f"[MOVE_TO_DLQ] max retry count exceeded for msg = {message.id}")
+            print(
+                f"[MOVE_TO_DLQ] message_id={message.short_id} "
+                f"state={message.state.value} "
+                f"max retry count exceeded"
+            )
 
             await self.complete_message()
+
 
         self.queue.task_done()
 
@@ -72,15 +89,17 @@ class MessageQueue:
         retry_at = datetime.now() + timedelta(seconds=delay)
 
         message.next_retry_at = retry_at
+        message.transition_to(MessageState.RETRY_WAIT)
 
         async with self.retry_condition:
             await self.delayed_queue.put(
-                    (retry_at.timestamp() , message.id , message)
+                    (retry_at.timestamp() , message.short_id , message)
             )
             self.retry_condition.notify()
 
         print(
-            f"[RETRY_SCHEDULED] message_id={message.id} "
+            f"[RETRY_SCHEDULED] message_id={message.short_id} "
+            f"state={message.state.value} "
             f"retry_count={message.retry_count} "
             f"delay={delay:.2f}s "
             f"next_retry_at={message.next_retry_at}"
@@ -133,11 +152,13 @@ class MessageQueue:
                 # from the delayed queue
                 self.delayed_queue.get_nowait()
 
+            message.transition_to(MessageState.PENDING)
             await self.queue.put(message)
             self.delayed_queue.task_done()
     
             print(
                 f"[READY_STATE] message_id={message_id} "
+                f"state={message.state.value} "
                 f"back to main queue"
             )
 

@@ -36,7 +36,7 @@ class DeliveryWorker:
                 
                 print(
                     f"[WORKER {self.worker_id}] "
-                    f"Delivery Done -> message_id={message.id}"
+                    f"Delivery Done -> message_id={message.short_id}"
                 )
 
                 await self.message_queue.ack(message)
