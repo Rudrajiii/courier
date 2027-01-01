@@ -10,8 +10,10 @@ class Message:
     id: str = field(default_factory=lambda: str(uuid4()))
     created_at: datetime = field(default_factory=datetime.now)
     retry_count: int = 0
-    last_error: str | None = None
     failed_at: datetime | None = None
+    failure_history: list = field(default_factory=list)
+    last_error: str | None = None
+    last_error_type: str | None = None
     next_retry_at: datetime | None = None
     state: MessageState = MessageState.PENDING
 

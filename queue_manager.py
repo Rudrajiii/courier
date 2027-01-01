@@ -1,8 +1,10 @@
 import asyncio
+import random
 from message import Message
-from configs.configuration import MAX_RETRIES , FIXED_BASE_DELAY
+from configs.configuration import MAX_RETRIES , BASE_DELAY , MAX_DELAY
 from datetime import datetime , timedelta
 from utils.message_states import MessageState
+from exceptions.errors import TransientError
 
 class MessageQueue:
     def __init__(self):
@@ -37,6 +39,7 @@ class MessageQueue:
 
         # fucking synchronous...took me 20 mins to find out
         message.transition_to(MessageState.COMPLETED)
+        message.next_retry_at = None
         self.queue.task_done()
 
 
@@ -46,8 +49,6 @@ class MessageQueue:
             )
 
         await self.complete_message()
-
-
 
     async def nack(self , message:Message , requeue=True):
 
@@ -59,23 +60,29 @@ class MessageQueue:
         if requeue and message.retry_count < MAX_RETRIES:
             message.retry_count += 1
 
+            # call the calculate_backoff() to get the new delay
+            exp_delay = self.calculate_backoff(message.retry_count)
+
             await self.schedule_retry(
                 message,
-                delay=FIXED_BASE_DELAY
+                delay=exp_delay
             )
 
             print(
-                f"[NACK] retry scheduled: {message.short_id} ",
+                f"[NACK] message_id={message.short_id} "
+                f"retry_count=({message.retry_count}/{MAX_RETRIES}) "
+                f"retry_delay={exp_delay}s"
             )
         else:
             # print(f"[NACK] message rejected -> {message.short_id}")
             message.transition_to(MessageState.DEAD_LETTERED)
+            message.next_retry_at = None
             await self.dlq.put(message)
 
             print(
                 f"[MOVE_TO_DLQ] message_id={message.short_id} "
                 f"state={message.state.value} "
-                f"max retry count exceeded"
+                f"reason={message.last_error_type}"
             )
 
             await self.complete_message()
@@ -179,6 +186,29 @@ class MessageQueue:
             while self.pending_message > 0:
                 await self.pending_condition.wait()
 
+    async def handle_failure(self , message: Message , error: Exception):
+        self.add_failure_data(message , error)
+
+        if isinstance(error , TransientError):
+            await self.nack(message, requeue=True)
+        else:
+            await self.nack(message, requeue=False)
+
+    def add_failure_data(self , message:Message, error:Exception) -> None:
+        # required for debugging later in dlq
+
+        now = datetime.now()
+
+        message.last_error = str(error)
+        message.last_error_type = type(error).__name__
+        message.failed_at = now
+
+        message.failure_history.append({
+            "error_type": type(error).__name__,
+            "error_message": str(error),
+            "failed_at": now
+        })
+
     def inspect_dlq(self):
         print("\n---DEAD LETTER QUEUE---")
         if self.dlq.empty():
@@ -187,3 +217,18 @@ class MessageQueue:
 
         for message in list(self.dlq._queue):
             print(message.to_dict())
+
+    def calculate_backoff(self , retry_count:int) -> float:
+        exp_delay = min(
+            BASE_DELAY * (2 ** (retry_count - 1)),
+            MAX_DELAY
+        )
+        # here applying the maximum backoff cap so that
+        # delay time does not sky rocket
+        # also adding equal jitter
+        return random.uniform(
+             exp_delay / 2,
+             exp_delay
+        )
+
+    
